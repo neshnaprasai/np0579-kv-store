@@ -3,7 +3,7 @@ import json
 import os
 import sys
 import time
-
+from copy import deepcopy 
 
 class KeyValueStore:
     """Persistent key-value store using a linear index."""
@@ -12,6 +12,10 @@ class KeyValueStore:
         self.filename = filename
         self.index = []
         self.expirations = []
+        self.in_transaction = False
+        self.transaction_log = []
+        self.saved_index = []
+        self.saved_expirations = []
 
         with open(self.filename, "a", encoding="utf-8"):
             pass
@@ -41,6 +45,10 @@ class KeyValueStore:
 
     def append_log(self, record):
         """Persist a record using append-only storage."""
+        if self.in_transaction:
+            self.transaction_log.append(record)
+            return
+
         with open(self.filename, "a", encoding="utf-8") as file:
             file.write(json.dumps(record) + "\n")
             file.flush()
@@ -54,27 +62,33 @@ class KeyValueStore:
                     continue
 
                 record = json.loads(line)
+                self.replay_record(record)
 
-                if record[0] == "MSET":
-                    for key, value in record[1:]:
-                        self.update_index(key, value)
-                        self.clear_expiration(key)
+    def replay_record(self, record):
+        if record[0] == "TRANSACTION" and len(record) == 3:
+            for operation in record[1]:
+                self.replay_record(operation)
 
-                elif len(record) == 2:
-                    key, value = record
-                    self.update_index(key, value)
-                    self.clear_expiration(key)
+        elif record[0] == "MSET":
+            for key, value in record[1:]:
+                self.update_index(key, value)
+                self.clear_expiration(key)
 
-                elif record[0] == "SET":
-                    self.update_index(record[1], record[2])
-                    self.clear_expiration(record[1])
+        elif len(record) == 2:
+            key, value = record
+            self.update_index(key, value)
+            self.clear_expiration(key)
 
-                elif record[0] == "DEL":
-                    self.remove_index(record[1])
-                    self.clear_expiration(record[1])
+        elif record[0] == "SET":
+            self.update_index(record[1], record[2])
+            self.clear_expiration(record[1])
 
-                elif record[0] == "EXPIRE":
-                    self.set_expiration(record[1], record[2]) 
+        elif record[0] == "DEL":
+            self.remove_index(record[1])
+            self.clear_expiration(record[1])
+
+        elif record[0] == "EXPIRE":
+            self.set_expiration(record[1], record[2])
 
     def set(self, key, value):
         self.append_log(["SET", key, value])
@@ -152,7 +166,38 @@ class KeyValueStore:
             key for key, value in self.index
             if start <= key <= end and not self.is_expired(key)
         )
+    def begin(self):
+        if self.in_transaction:
+            return "ERROR"
 
+        self.saved_index = deepcopy(self.index)
+        self.saved_expirations = deepcopy(self.expirations)
+        self.transaction_log = []
+        self.in_transaction = True
+        return "OK"
+
+    def commit(self):
+        if not self.in_transaction:
+            return "ERROR"
+
+        self.in_transaction = False
+        self.append_log(["TRANSACTION", self.transaction_log, None])
+        self.transaction_log = []
+        self.saved_index = []
+        self.saved_expirations = []
+        return "OK"
+
+    def abort(self):
+        if not self.in_transaction:
+            return "ERROR"
+
+        self.index = self.saved_index
+        self.expirations = self.saved_expirations
+        self.transaction_log = []
+        self.saved_index = []
+        self.saved_expirations = []
+        self.in_transaction = False
+        return "OK"
 
 def main():
     database = KeyValueStore()
@@ -204,6 +249,15 @@ def main():
         elif command == "RANGE" and len(parts) == 3:
             print(" ".join(database.range_keys(parts[1], parts[2])),
                   flush=True)
+
+        elif command == "BEGIN" and len(parts) == 1:
+            print(database.begin(), flush=True)
+
+        elif command == "COMMIT" and len(parts) == 1:
+            print(database.commit(), flush=True)
+
+        elif command == "ABORT" and len(parts) == 1:
+            print(database.abort(), flush=True)
 
         elif command == "EXIT":
             break
