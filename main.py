@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 
 
 class KeyValueStore:
@@ -10,6 +11,7 @@ class KeyValueStore:
     def __init__(self, filename="data.db"):
         self.filename = filename
         self.index = []
+        self.expirations = []
 
         with open(self.filename, "a", encoding="utf-8"):
             pass
@@ -53,51 +55,103 @@ class KeyValueStore:
 
                 record = json.loads(line)
 
-                if len(record) == 2:
+                if record[0] == "MSET":
+                    for key, value in record[1:]:
+                        self.update_index(key, value)
+                        self.clear_expiration(key)
+
+                elif len(record) == 2:
                     key, value = record
                     self.update_index(key, value)
+                    self.clear_expiration(key)
 
                 elif record[0] == "SET":
                     self.update_index(record[1], record[2])
+                    self.clear_expiration(record[1])
 
                 elif record[0] == "DEL":
                     self.remove_index(record[1])
+                    self.clear_expiration(record[1])
 
-                elif record[0] == "MSET":
-                    for key, value in record[1:]:
-                        self.update_index(key, value)
+                elif record[0] == "EXPIRE":
+                    self.set_expiration(record[1], record[2]) 
 
     def set(self, key, value):
         self.append_log(["SET", key, value])
         self.update_index(key, value)
+        self.clear_expiration(key)
 
     def get(self, key):
         position = self.find(key)
 
-        if position == -1:
+        if position == -1 or self.is_expired(key):
             return "NULL"
 
         return self.index[position][1]
 
     def delete(self, key):
-        if self.find(key) == -1:
+        if not self.exists(key):
             return 0
 
         self.append_log(["DEL", key, None])
         self.remove_index(key)
+        self.clear_expiration(key)
         return 1
 
     def exists(self, key):
-        return int(self.find(key) != -1)
+        return int(
+            self.find(key) != -1 and not self.is_expired(key)
+        )
 
     def mset(self, pairs):
-        self.append_log(["MSET", *pairs, []])
+        self.append_log(["MSET", *pairs])
 
         for key, value in pairs:
             self.update_index(key, value)
+            self.clear_expiration(key)
 
     def mget(self, keys):
         return [self.get(key) for key in keys]
+
+    def clear_expiration(self, key):
+        self.expirations = [
+            entry for entry in self.expirations if entry[0] != key
+        ]
+
+    def set_expiration(self, key, deadline):
+        self.clear_expiration(key)
+        self.expirations.append([key, deadline])
+
+    def is_expired(self, key):
+        for saved_key, deadline in self.expirations:
+            if saved_key == key:
+                return time.time() >= deadline
+        return False
+
+    def expire(self, key, seconds):
+        if not self.exists(key):
+            return 0
+
+        deadline = time.time() + seconds
+        self.append_log(["EXPIRE", key, deadline])
+        self.set_expiration(key, deadline)
+        return 1
+
+    def ttl(self, key):
+        if not self.exists(key):
+            return -2
+
+        for saved_key, deadline in self.expirations:
+            if saved_key == key:
+                return max(0, int(deadline - time.time()))
+
+        return -1
+
+    def range_keys(self, start, end):
+        return sorted(
+            key for key, value in self.index
+            if start <= key <= end and not self.is_expired(key)
+        )
 
 
 def main():
@@ -130,13 +184,26 @@ def main():
             for i in range(1, len(parts), 2):
                 pairs.append([parts[i], parts[i + 1]])
 
-            for key, value in pairs:
-                database.set(key, value)
+            database.mset(pairs)
 
             print("OK", flush=True)
 
         elif command == "MGET" and len(parts) >= 2:
             print(" ".join(database.mget(parts[1:])), flush=True)
+
+        elif command == "EXPIRE" and len(parts) == 3:
+            try:
+                print(database.expire(parts[1], int(parts[2])),
+                      flush=True)
+            except ValueError:
+                print("ERROR", flush=True)
+
+        elif command == "TTL" and len(parts) == 2:
+            print(database.ttl(parts[1]), flush=True)
+
+        elif command == "RANGE" and len(parts) == 3:
+            print(" ".join(database.range_keys(parts[1], parts[2])),
+                  flush=True)
 
         elif command == "EXIT":
             break
