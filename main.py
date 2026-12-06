@@ -438,7 +438,8 @@ def main():
             print("OK", flush=True)
 
         elif command == "GET" and len(parts) == 2:
-            print(database.get(parts[1]), flush=True)
+            value = database.get(parts[1])
+            print("" if value == "NULL" else value, flush=True)
 
         elif command == "DEL" and len(parts) == 2:
             print(database.delete(parts[1]), flush=True)
@@ -457,7 +458,8 @@ def main():
             print("OK", flush=True)
 
         elif command == "MGET" and len(parts) >= 2:
-            print(" ".join(database.mget(parts[1:])), flush=True)
+            for value in database.mget(parts[1:]):
+                print("" if value == "NULL" else value, flush=True)
 
         elif command == "EXPIRE" and len(parts) == 3:
             try:
@@ -470,8 +472,9 @@ def main():
             print(database.ttl(parts[1]), flush=True)
 
         elif command == "RANGE" and len(parts) == 3:
-            print(" ".join(database.range_keys(parts[1], parts[2])),
-                  flush=True)
+            for key in database.range_keys(parts[1], parts[2]):
+                print(key, flush=True)
+            print("END", flush=True)
 
         elif command == "HSET" and len(parts) >= 4:
             print(database.hset(
@@ -494,9 +497,11 @@ def main():
 
         elif command == "LRANGE" and len(parts) == 4:
             try:
-                print(" ".join(database.lrange(
+                for value in database.lrange(
                     parts[1], int(parts[2]), int(parts[3])
-                )), flush=True)
+                ):
+                    print(value, flush=True)
+                print("END", flush=True)
             except ValueError:
                 print("ERROR", flush=True)
 
