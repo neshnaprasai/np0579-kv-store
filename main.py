@@ -1,9 +1,9 @@
-
 import json
 import os
 import sys
 import time
-from copy import deepcopy 
+from copy import deepcopy
+
 
 class KeyValueStore:
     """Persistent key-value store using a linear index."""
@@ -13,11 +13,13 @@ class KeyValueStore:
         self.index = []
         self.expirations = []
         self.hashes = []
+        self.lists = []
         self.in_transaction = False
         self.transaction_log = []
         self.saved_index = []
         self.saved_expirations = []
         self.saved_hashes = []
+        self.saved_lists = []
 
         with open(self.filename, "a", encoding="utf-8"):
             pass
@@ -33,6 +35,7 @@ class KeyValueStore:
 
     def update_index(self, key, value):
         self.remove_hash(key)
+        self.remove_list(key)
         position = self.find(key)
 
         if position == -1:
@@ -77,6 +80,14 @@ class KeyValueStore:
                 self.update_index(key, value)
                 self.clear_expiration(key)
 
+        elif record[0] == "FLUSHDB" and len(record) == 3:
+            self.clear_all()
+
+        elif record[0] == "COUNTER" and len(record) == 4:
+            self.update_index(record[1], record[2])
+            if not record[3]:
+                self.clear_expiration(record[1])
+
         elif len(record) == 2:
             key, value = record
             self.update_index(key, value)
@@ -89,14 +100,20 @@ class KeyValueStore:
         elif record[0] == "DEL":
             self.remove_index(record[1])
             self.remove_hash(record[1])
+            self.remove_list(record[1])
             self.clear_expiration(record[1])
 
         elif record[0] == "EXPIRE":
             self.set_expiration(record[1], record[2])
 
-
         elif record[0] == "HSET":
             self.update_hash(record[1], record[2], record[3])
+
+        elif record[0] == "LPUSH":
+            self.update_list(record[1], record[2], left=True)
+
+        elif record[0] == "RPUSH":
+            self.update_list(record[1], record[2], left=False)
 
     def set(self, key, value):
         self.append_log(["SET", key, value])
@@ -118,12 +135,14 @@ class KeyValueStore:
         self.append_log(["DEL", key, None])
         self.remove_index(key)
         self.remove_hash(key)
+        self.remove_list(key)
         self.clear_expiration(key)
         return 1
 
     def exists(self, key):
         return int(
-            (self.find(key) != -1 or self.find_hash(key) != -1)
+            (self.find(key) != -1 or self.find_hash(key) != -1
+             or self.find_list(key) != -1)
             and not self.is_expired(key)
         )
 
@@ -174,12 +193,13 @@ class KeyValueStore:
     def range_keys(self, start, end):
         keys = []
 
-        for key, value in self.index + self.hashes:
+        for key, value in self.index + self.hashes + self.lists:
             if start <= key <= end and not self.is_expired(key):
                 if key not in keys:
                     keys.append(key)
 
         return sorted(keys)
+
     def find_hash(self, key):
         for i, entry in enumerate(self.hashes):
             if entry[0] == key:
@@ -210,13 +230,15 @@ class KeyValueStore:
         return 1
 
     def hset(self, key, field, value):
-        if self.find(key) != -1 and not self.is_expired(key):
+        if (self.find(key) != -1 or self.find_list(key) != -1) \
+                and not self.is_expired(key):
             return "ERROR"
 
         if self.is_expired(key):
             self.append_log(["DEL", key, None])
             self.remove_index(key)
             self.remove_hash(key)
+            self.remove_list(key)
             self.clear_expiration(key)
 
         self.append_log(["HSET", key, field, value])
@@ -246,7 +268,118 @@ class KeyValueStore:
             result.extend([field, value])
 
         return result
-     
+
+    def find_list(self, key):
+        for i, entry in enumerate(self.lists):
+            if entry[0] == key:
+                return i
+        return -1
+
+    def remove_list(self, key):
+        position = self.find_list(key)
+
+        if position != -1:
+            self.lists.pop(position)
+
+    def update_list(self, key, values, left=False):
+        position = self.find_list(key)
+
+        if position == -1:
+            self.lists.append([key, []])
+            position = self.find_list(key)
+
+        items = self.lists[position][1]
+
+        for value in values:
+            if left:
+                items.insert(0, value)
+            else:
+                items.append(value)
+
+        return len(items)
+
+    def push(self, key, values, left=False):
+        if not self.is_expired(key):
+            if self.find(key) != -1 or self.find_hash(key) != -1:
+                return "ERROR"
+
+        if self.is_expired(key):
+            self.append_log(["DEL", key, None])
+            self.remove_index(key)
+            self.remove_hash(key)
+            self.remove_list(key)
+            self.clear_expiration(key)
+
+        command = "LPUSH" if left else "RPUSH"
+        self.append_log([command, key, values])
+
+        return self.update_list(key, values, left)
+
+    def lpush(self, key, values):
+        return self.push(key, values, left=True)
+
+    def rpush(self, key, values):
+        return self.push(key, values, left=False)
+
+    def lrange(self, key, start, end):
+        position = self.find_list(key)
+
+        if position == -1 or self.is_expired(key):
+            return []
+
+        items = self.lists[position][1]
+        length = len(items)
+
+        if start < 0:
+            start = length + start
+
+        if end < 0:
+            end = length + end
+
+        start = max(0, start)
+        end = min(length - 1, end)
+
+        if start > end:
+            return []
+
+        return items[start:end + 1]
+
+    def change_counter(self, key, amount):
+        active = bool(self.exists(key))
+        if active:
+            position = self.find(key)
+            if position == -1:
+                return "ERROR"
+            try:
+                number = int(self.index[position][1])
+            except ValueError:
+                return "ERROR"
+        else:
+            number = 0
+
+        number += amount
+        record = ["COUNTER", key, str(number), active]
+        self.append_log(record)
+        self.replay_record(record)
+        return number
+
+    def incr(self, key):
+        return self.change_counter(key, 1)
+
+    def decr(self, key):
+        return self.change_counter(key, -1)
+
+    def clear_all(self):
+        self.index = []
+        self.hashes = []
+        self.lists = []
+        self.expirations = []
+
+    def flushdb(self):
+        self.append_log(["FLUSHDB", None, None])
+        self.clear_all()
+        return "OK"
+
     def begin(self):
         if self.in_transaction:
             return "ERROR"
@@ -254,6 +387,7 @@ class KeyValueStore:
         self.saved_index = deepcopy(self.index)
         self.saved_expirations = deepcopy(self.expirations)
         self.saved_hashes = deepcopy(self.hashes)
+        self.saved_lists = deepcopy(self.lists)
         self.transaction_log = []
         self.in_transaction = True
         return "OK"
@@ -268,6 +402,7 @@ class KeyValueStore:
         self.saved_index = []
         self.saved_expirations = []
         self.saved_hashes = []
+        self.saved_lists = []
         return "OK"
 
     def abort(self):
@@ -277,12 +412,15 @@ class KeyValueStore:
         self.index = self.saved_index
         self.expirations = self.saved_expirations
         self.hashes = self.saved_hashes
+        self.lists = self.saved_lists
         self.transaction_log = []
         self.saved_index = []
         self.saved_expirations = []
         self.saved_hashes = []
+        self.saved_lists = []
         self.in_transaction = False
         return "OK"
+
 
 def main():
     database = KeyValueStore()
@@ -334,6 +472,7 @@ def main():
         elif command == "RANGE" and len(parts) == 3:
             print(" ".join(database.range_keys(parts[1], parts[2])),
                   flush=True)
+
         elif command == "HSET" and len(parts) >= 4:
             print(database.hset(
                 parts[1], parts[2], " ".join(parts[3:])
@@ -346,6 +485,29 @@ def main():
         elif command == "HGETALL" and len(parts) == 2:
             print(" ".join(database.hgetall(parts[1])),
                   flush=True)
+
+        elif command == "LPUSH" and len(parts) >= 3:
+            print(database.lpush(parts[1], parts[2:]), flush=True)
+
+        elif command == "RPUSH" and len(parts) >= 3:
+            print(database.rpush(parts[1], parts[2:]), flush=True)
+
+        elif command == "LRANGE" and len(parts) == 4:
+            try:
+                print(" ".join(database.lrange(
+                    parts[1], int(parts[2]), int(parts[3])
+                )), flush=True)
+            except ValueError:
+                print("ERROR", flush=True)
+
+        elif command == "INCR" and len(parts) == 2:
+            print(database.incr(parts[1]), flush=True)
+
+        elif command == "DECR" and len(parts) == 2:
+            print(database.decr(parts[1]), flush=True)
+
+        elif command == "FLUSHDB" and len(parts) == 1:
+            print(database.flushdb(), flush=True)
 
         elif command == "BEGIN" and len(parts) == 1:
             print(database.begin(), flush=True)
