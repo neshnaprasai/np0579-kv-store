@@ -12,10 +12,12 @@ class KeyValueStore:
         self.filename = filename
         self.index = []
         self.expirations = []
+        self.hashes = []
         self.in_transaction = False
         self.transaction_log = []
         self.saved_index = []
         self.saved_expirations = []
+        self.saved_hashes = []
 
         with open(self.filename, "a", encoding="utf-8"):
             pass
@@ -30,6 +32,7 @@ class KeyValueStore:
         return -1
 
     def update_index(self, key, value):
+        self.remove_hash(key)
         position = self.find(key)
 
         if position == -1:
@@ -85,10 +88,15 @@ class KeyValueStore:
 
         elif record[0] == "DEL":
             self.remove_index(record[1])
+            self.remove_hash(record[1])
             self.clear_expiration(record[1])
 
         elif record[0] == "EXPIRE":
             self.set_expiration(record[1], record[2])
+
+
+        elif record[0] == "HSET":
+            self.update_hash(record[1], record[2], record[3])
 
     def set(self, key, value):
         self.append_log(["SET", key, value])
@@ -109,12 +117,14 @@ class KeyValueStore:
 
         self.append_log(["DEL", key, None])
         self.remove_index(key)
+        self.remove_hash(key)
         self.clear_expiration(key)
         return 1
 
     def exists(self, key):
         return int(
-            self.find(key) != -1 and not self.is_expired(key)
+            (self.find(key) != -1 or self.find_hash(key) != -1)
+            and not self.is_expired(key)
         )
 
     def mset(self, pairs):
@@ -162,16 +172,88 @@ class KeyValueStore:
         return -1
 
     def range_keys(self, start, end):
-        return sorted(
-            key for key, value in self.index
-            if start <= key <= end and not self.is_expired(key)
-        )
+        keys = []
+
+        for key, value in self.index + self.hashes:
+            if start <= key <= end and not self.is_expired(key):
+                if key not in keys:
+                    keys.append(key)
+
+        return sorted(keys)
+    def find_hash(self, key):
+        for i, entry in enumerate(self.hashes):
+            if entry[0] == key:
+                return i
+        return -1
+
+    def remove_hash(self, key):
+        position = self.find_hash(key)
+
+        if position != -1:
+            self.hashes.pop(position)
+
+    def update_hash(self, key, field, value):
+        position = self.find_hash(key)
+
+        if position == -1:
+            self.hashes.append([key, [[field, value]]])
+            return 1
+
+        fields = self.hashes[position][1]
+
+        for entry in fields:
+            if entry[0] == field:
+                entry[1] = value
+                return 0
+
+        fields.append([field, value])
+        return 1
+
+    def hset(self, key, field, value):
+        if self.find(key) != -1 and not self.is_expired(key):
+            return "ERROR"
+
+        if self.is_expired(key):
+            self.append_log(["DEL", key, None])
+            self.remove_index(key)
+            self.remove_hash(key)
+            self.clear_expiration(key)
+
+        self.append_log(["HSET", key, field, value])
+        return self.update_hash(key, field, value)
+
+    def hget(self, key, field):
+        position = self.find_hash(key)
+
+        if position == -1 or self.is_expired(key):
+            return "NULL"
+
+        for saved_field, value in self.hashes[position][1]:
+            if saved_field == field:
+                return value
+
+        return "NULL"
+
+    def hgetall(self, key):
+        position = self.find_hash(key)
+
+        if position == -1 or self.is_expired(key):
+            return []
+
+        result = []
+
+        for field, value in self.hashes[position][1]:
+            result.extend([field, value])
+
+        return result
+     
     def begin(self):
         if self.in_transaction:
             return "ERROR"
 
         self.saved_index = deepcopy(self.index)
         self.saved_expirations = deepcopy(self.expirations)
+        self.saved_hashes = deepcopy(self.hashes)
         self.transaction_log = []
         self.in_transaction = True
         return "OK"
@@ -185,6 +267,7 @@ class KeyValueStore:
         self.transaction_log = []
         self.saved_index = []
         self.saved_expirations = []
+        self.saved_hashes = []
         return "OK"
 
     def abort(self):
@@ -193,9 +276,11 @@ class KeyValueStore:
 
         self.index = self.saved_index
         self.expirations = self.saved_expirations
+        self.hashes = self.saved_hashes
         self.transaction_log = []
         self.saved_index = []
         self.saved_expirations = []
+        self.saved_hashes = []
         self.in_transaction = False
         return "OK"
 
@@ -248,6 +333,18 @@ def main():
 
         elif command == "RANGE" and len(parts) == 3:
             print(" ".join(database.range_keys(parts[1], parts[2])),
+                  flush=True)
+        elif command == "HSET" and len(parts) >= 4:
+            print(database.hset(
+                parts[1], parts[2], " ".join(parts[3:])
+            ), flush=True)
+
+        elif command == "HGET" and len(parts) == 3:
+            print(database.hget(parts[1], parts[2]),
+                  flush=True)
+
+        elif command == "HGETALL" and len(parts) == 2:
+            print(" ".join(database.hgetall(parts[1])),
                   flush=True)
 
         elif command == "BEGIN" and len(parts) == 1:
