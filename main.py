@@ -106,6 +106,11 @@ class KeyValueStore:
         elif record[0] == "EXPIRE":
             self.set_expiration(record[1], record[2])
 
+        elif record[0] == "LPOP":
+            self.pop_list(record[1], left=True)
+        elif record[0] == "RPOP":
+            self.pop_list(record[1], left=False)
+
         elif record[0] == "HSET":
             self.update_hash(record[1], record[2], record[3])
 
@@ -194,7 +199,9 @@ class KeyValueStore:
         keys = []
 
         for key, value in self.index + self.hashes + self.lists:
-            if start <= key <= end and not self.is_expired(key):
+            if (start in ("", '""') or start <= key) and (
+                end in ("", '""') or key <= end
+            ) and not self.is_expired(key):
                 if key not in keys:
                     keys.append(key)
 
@@ -380,6 +387,34 @@ class KeyValueStore:
         self.clear_all()
         return "OK"
 
+    def pop_list(self, key, left=True):
+        """Remove and return an item from either end of a list."""
+        position = self.find_list(key)
+        if position == -1:
+            return ""
+        items = self.lists[position][1]
+        if not items:
+            return ""
+        value = items.pop(0 if left else -1)
+        if not items:
+            self.remove_list(key)
+            self.clear_expiration(key)
+        return value
+
+    def lpop(self, key):
+        """Remove the first item from a list."""
+        if self.is_expired(key) or self.find_list(key) == -1:
+            return ""
+        self.append_log(["LPOP", key, None])
+        return self.pop_list(key, left=True)
+
+    def rpop(self, key):
+        """Remove the last item from a list."""
+        if self.is_expired(key) or self.find_list(key) == -1:
+            return ""
+        self.append_log(["RPOP", key, None])
+        return self.pop_list(key, left=False)
+
     def begin(self):
         if self.in_transaction:
             return "ERROR"
@@ -522,6 +557,12 @@ def main():
 
         elif command == "ABORT" and len(parts) == 1:
             print(database.abort(), flush=True)
+
+        elif command == "LPOP" and len(parts) == 2:
+            print(database.lpop(parts[1]), flush=True)
+
+        elif command == "RPOP" and len(parts) == 2:
+            print(database.rpop(parts[1]), flush=True)
 
         elif command == "EXIT":
             break
